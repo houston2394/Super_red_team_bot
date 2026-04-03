@@ -16,3 +16,7 @@ safety>=2.3.0
 
 # Utilities
 colorama>=0.4.6
+
+# Linting / formatting
+flake8>=6.0.0
+black>=23.0.0

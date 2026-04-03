@@ -1,11 +1,24 @@
+import json
+import logging
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from typing import Dict, List, Optional
+from urllib.parse import urljoin, urlparse
+
 import requests
 import urllib3
-from typing import List, Dict, Optional
-from urllib.parse import urljoin
-import json
-from concurrent.futures import ThreadPoolExecutor, as_completed
 
 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
+
+logger = logging.getLogger(__name__)
+
+
+def _validate_url(url: str) -> None:
+    """Raise ValueError if the URL scheme or hostname is invalid."""
+    parsed = urlparse(url)
+    if parsed.scheme not in ("http", "https"):
+        raise ValueError(f"Invalid URL scheme '{parsed.scheme}': only http/https allowed")
+    if not parsed.hostname:
+        raise ValueError(f"URL has no hostname: {url}")
 
 
 class EndpointScanner:
@@ -74,11 +87,12 @@ class EndpointScanner:
         max_threads: int = 5,
         verify_ssl: bool = False,
     ):
+        _validate_url(base_url)
         self.base_url = base_url.rstrip("/")
         self.timeout = timeout
         self.max_threads = max_threads
         self.verify_ssl = verify_ssl
-        self.discovered_endpoints = []
+        self.discovered_endpoints: List[Dict] = []
         self.common_paths = self.COMMON_PATHS.copy()
         self.session = requests.Session()
         self.session.headers.update({"User-Agent": "Mozilla/5.0 (RedTeam Scanner/1.0)"})
@@ -102,18 +116,16 @@ class EndpointScanner:
                     "redirects_to": response.headers.get("Location", ""),
                     "parameters": [],
                 }
-                print(f"[+] Found: {url} (Status: {response.status_code})")
+                logger.info("Found: %s (Status: %d)", url, response.status_code)
                 return endpoint_info
         except requests.exceptions.Timeout:
-            print(f"[-] Timeout: {url}")
-        except requests.exceptions.ConnectionError:
-            print(f"[-] Connection error: {url}")
-        except Exception as e:
-            print(f"[-] Error scanning {url}: {e}")
+            logger.debug("Timeout: %s", url)
+        except requests.exceptions.ConnectionError as e:
+            logger.debug("Connection error: %s — %s", url, e)
         return None
 
     def scan_common_paths(self) -> List[Dict]:
-        print(f"[*] Scanning {len(self.common_paths)} common paths on {self.base_url}")
+        logger.info("Scanning %d common paths on %s", len(self.common_paths), self.base_url)
         discovered = []
         with ThreadPoolExecutor(max_workers=self.max_threads) as executor:
             future_to_path = {
@@ -125,11 +137,11 @@ class EndpointScanner:
                 if result:
                     discovered.append(result)
         self.discovered_endpoints.extend(discovered)
-        print(f"[*] Discovered {len(discovered)} endpoints")
+        logger.info("Discovered %d endpoints", len(discovered))
         return discovered
 
     def scan_custom_paths(self, paths: List[str]) -> List[Dict]:
-        print(f"[*] Scanning {len(paths)} custom paths")
+        logger.info("Scanning %d custom paths", len(paths))
         discovered = []
         with ThreadPoolExecutor(max_workers=self.max_threads) as executor:
             future_to_path = {
@@ -151,14 +163,16 @@ class EndpointScanner:
         os.makedirs(os.path.dirname(output_file), exist_ok=True)
         with open(output_file, "w") as f:
             json.dump(self.discovered_endpoints, f, indent=2)
-        print(f"[*] Results saved to {output_file}")
+        logger.info("Results saved to %s", output_file)
 
-    def close(self):
+    def close(self) -> None:
         self.session.close()
 
 
 def main():
     import argparse
+
+    logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s: %(message)s")
 
     parser = argparse.ArgumentParser(description="Endpoint Scanner")
     parser.add_argument("target", help="Target base URL")
@@ -170,9 +184,14 @@ def main():
     parser.add_argument("--paths-file", help="File with custom paths to scan")
     args = parser.parse_args()
 
-    scanner = EndpointScanner(
-        base_url=args.target, timeout=args.timeout, max_threads=args.threads
-    )
+    try:
+        scanner = EndpointScanner(
+            base_url=args.target, timeout=args.timeout, max_threads=args.threads
+        )
+    except ValueError as e:
+        logger.error("Invalid target: %s", e)
+        return 1
+
     scanner.scan_common_paths()
 
     if args.paths_file:
@@ -182,7 +201,8 @@ def main():
 
     scanner.save_results(args.output)
     scanner.close()
-    print(f"\n[*] Scan complete. Found {len(scanner.get_results())} endpoints")
+    logger.info("Scan complete. Found %d endpoints", len(scanner.get_results()))
+    return 0
 
 
 if __name__ == "__main__":
