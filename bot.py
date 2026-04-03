@@ -1,66 +1,76 @@
 #!/usr/bin/env python3
 """
 Super_red_team_bot - Main Entry Point
-Orchestrates red team automation tasks through plugin system
+Orchestrates red team automation tasks through plugin system.
 """
 
+import configparser
+import json
+import logging
 import os
 import sys
-import argparse
-import configparser
-from typing import Dict, List, Optional
 from pathlib import Path
+from typing import Any, Dict, List, Optional
+
 from dotenv import load_dotenv
 
 from plugins.loader import PluginLoader
+from recon.fuzzer import _validate_url
+
+logger = logging.getLogger(__name__)
+
+# Environment variable overrides for key paths
+_DEFAULT_CONFIG = os.getenv("RTBOT_CONFIG", "config/sample_config.ini")
+_DEFAULT_PLUGIN_DIR = os.getenv("RTBOT_PLUGIN_DIR", "plugins")
+
+_VALID_LOG_LEVELS = {"DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"}
+_REQUIRED_CONFIG_SECTIONS = ("general", "recon", "plugins")
+
+
+def setup_logging(level: str = "INFO") -> None:
+    """Configure root logger. Call once at application startup."""
+    numeric = getattr(logging, level.upper(), logging.INFO)
+    logging.basicConfig(
+        level=numeric,
+        format="%(asctime)s %(levelname)s %(name)s: %(message)s",
+        datefmt="%Y-%m-%dT%H:%M:%S",
+    )
 
 
 class RedTeamBot:
-    """
-    Main bot orchestrator for red team operations
-    """
+    """Main bot orchestrator for red team operations."""
 
     def __init__(self, config_file: Optional[str] = None):
-        """
-        Initialize the Red Team Bot
-
-        Args:
-            config_file: Path to configuration file (default: config/sample_config.ini)
-        """
-        # Load environment variables
         load_dotenv()
 
-        # Initialize configuration
-        self.config_file = config_file or "config/sample_config.ini"
+        self.config_file = config_file or _DEFAULT_CONFIG
         self.config = self._load_config()
 
-        # Initialize plugin loader
-        plugin_dir = "plugins"
+        log_level = self.config.get("general", "log_level", fallback="INFO").strip('"')
+        if log_level not in _VALID_LOG_LEVELS:
+            logger.warning("Unknown log_level '%s' in config; defaulting to INFO", log_level)
+            log_level = "INFO"
+        setup_logging(log_level)
+
+        plugin_dir = _DEFAULT_PLUGIN_DIR
         self.plugin_loader = PluginLoader(plugin_dir)
 
-        # Initialize state
-        self.loaded_plugins = {}
-        self.results = {}
+        self.loaded_plugins: Dict[str, Any] = {}
+        self.results: Dict[str, Any] = {}
 
-        print(f"[RedTeamBot] Initialized with config: {self.config_file}")
+        logger.info("Initialized with config: %s", self.config_file)
 
     def _load_config(self) -> configparser.ConfigParser:
-        """
-        Load configuration from INI file
-
-        Returns:
-            ConfigParser object with configuration
-        """
         config = configparser.ConfigParser()
 
         if os.path.exists(self.config_file):
             config.read(self.config_file)
-            print(f"[RedTeamBot] Loaded config from {self.config_file}")
+            logger.debug("Loaded config from %s", self.config_file)
+            self._validate_config(config)
         else:
-            print(
-                f"[RedTeamBot] Config file not found: {self.config_file}, using defaults"
+            logger.warning(
+                "Config file not found: %s — using defaults", self.config_file
             )
-            # Set defaults
             config["general"] = {"log_level": "INFO", "output_dir": "recon/"}
             config["recon"] = {
                 "endpoints_file": "recon/endpoints.json",
@@ -70,23 +80,21 @@ class RedTeamBot:
 
         return config
 
+    def _validate_config(self, config: configparser.ConfigParser) -> None:
+        for section in _REQUIRED_CONFIG_SECTIONS:
+            if not config.has_section(section):
+                logger.warning(
+                    "Config missing expected section [%s]; some features may not work",
+                    section,
+                )
+
     def load_plugins(self, plugin_names: Optional[List[str]] = None) -> int:
-        """
-        Load specified plugins or all enabled plugins from config
-
-        Args:
-            plugin_names: Optional list of plugin names to load
-
-        Returns:
-            Number of plugins successfully loaded
-        """
+        """Load plugins by name list, config, or auto-discover. Returns count loaded."""
         if plugin_names is None:
-            # Load from config
-            enabled_str = self.config.get("plugins", "enabled", fallback="")
+            enabled_str = self.config.get("plugins", "enabled", fallback="").strip('"[]')
             if enabled_str:
-                plugin_names = [p.strip() for p in enabled_str.split(",") if p.strip()]
+                plugin_names = [p.strip().strip('"') for p in enabled_str.split(",") if p.strip()]
             else:
-                # Discover all plugins
                 plugin_names = self.plugin_loader.discover()
 
         count = 0
@@ -95,164 +103,138 @@ class RedTeamBot:
             if plugin:
                 self.loaded_plugins[name] = plugin
                 count += 1
-                print(f"[RedTeamBot] Loaded plugin: {name}")
+                logger.info("Loaded plugin: %s", name)
             else:
-                print(f"[RedTeamBot] Failed to load plugin: {name}")
+                logger.warning("Failed to load plugin: %s", name)
 
-        print(f"[RedTeamBot] Loaded {count}/{len(plugin_names)} plugins")
+        logger.info("Loaded %d/%d plugins", count, len(plugin_names))
         return count
 
-    def run_plugin(self, plugin_name: str, **kwargs) -> Optional[Dict]:
-        """
-        Execute a specific plugin
-
-        Args:
-            plugin_name: Name of the plugin to execute
-            **kwargs: Arguments to pass to the plugin
-
-        Returns:
-            Plugin execution result or None if failed
-        """
+    def run_plugin(self, plugin_name: str, **kwargs) -> Optional[Dict[str, Any]]:
+        """Execute a single plugin. Returns result dict or None."""
         if plugin_name not in self.loaded_plugins:
             plugin = self.plugin_loader.load(plugin_name)
             if plugin:
                 self.loaded_plugins[plugin_name] = plugin
             else:
-                print(f"[RedTeamBot] Plugin not found: {plugin_name}")
+                logger.error("Plugin not found: %s", plugin_name)
                 return None
 
-        print(f"[RedTeamBot] Executing plugin: {plugin_name}")
+        logger.info("Executing plugin: %s", plugin_name)
         result = self.plugin_loader.execute(plugin_name, **kwargs)
 
         if result:
             self.results[plugin_name] = result
-            print(f"[RedTeamBot] Plugin '{plugin_name}' completed")
+            logger.info("Plugin '%s' completed", plugin_name)
         else:
-            print(f"[RedTeamBot] Plugin '{plugin_name}' failed")
+            logger.warning("Plugin '%s' returned no result", plugin_name)
 
         return result
 
-    def run_all_plugins(self, **kwargs) -> Dict[str, any]:
-        """
-        Execute all loaded plugins
-
-        Args:
-            **kwargs: Arguments to pass to each plugin
-
-        Returns:
-            Dictionary mapping plugin names to their results
-        """
-        print(f"[RedTeamBot] Running {len(self.loaded_plugins)} plugins")
-
-        for plugin_name in self.loaded_plugins:
+    def run_all_plugins(self, **kwargs) -> Dict[str, Any]:
+        """Execute all loaded plugins. Returns mapping of plugin name to result."""
+        logger.info("Running %d plugins", len(self.loaded_plugins))
+        for plugin_name in list(self.loaded_plugins):
             self.run_plugin(plugin_name, **kwargs)
-
         return self.results
 
-    def get_results(self) -> Dict[str, any]:
-        """
-        Get all plugin execution results
-
-        Returns:
-            Dictionary of results
-        """
+    def get_results(self) -> Dict[str, Any]:
         return self.results
 
     def save_results(self, output_file: str) -> None:
-        """
-        Save results to a file
-
-        Args:
-            output_file: Path to output file (JSON format)
-        """
-        import json
-
         output_path = Path(output_file)
         output_path.parent.mkdir(parents=True, exist_ok=True)
-
         with open(output_file, "w") as f:
             json.dump(self.results, f, indent=2)
+        logger.info("Results saved to %s", output_file)
 
-        print(f"[RedTeamBot] Results saved to {output_file}")
+    def close(self) -> None:
+        """Release any open sessions held by recon modules."""
+        # Recon objects created by plugins carry their own sessions; bot-level
+        # cleanup is a no-op today but provides a stable hook for subclasses.
+        logger.debug("Bot shutdown complete")
 
 
-def main():
-    """
-    Command-line interface for the bot
-    """
+def main() -> int:
+    """Command-line interface for the bot."""
+    import argparse
+
+    # Bootstrap logging before config is read
+    setup_logging("INFO")
+
     parser = argparse.ArgumentParser(
         description="Super_red_team_bot - Red Team Automation Toolkit"
     )
-
     parser.add_argument(
         "--config",
         "-c",
-        help="Path to configuration file",
-        default="config/sample_config.ini",
+        help="Path to configuration file (env: RTBOT_CONFIG)",
+        default=_DEFAULT_CONFIG,
     )
-
     parser.add_argument("--plugin", "-p", help="Run specific plugin", default=None)
-
     parser.add_argument(
         "--plugins", help="Comma-separated list of plugins to load", default=None
     )
-
     parser.add_argument(
         "--target",
         "-t",
-        help="Target URL or identifier",
+        help="Target URL or identifier (env: TARGET_BASE_URL)",
         default=os.getenv("TARGET_BASE_URL", "https://example.com"),
     )
-
     parser.add_argument(
         "--output", "-o", help="Output file for results (JSON)", default=None
     )
-
     parser.add_argument(
         "--list-plugins", help="List available plugins and exit", action="store_true"
     )
-
     parser.add_argument(
         "--verbose", "-v", help="Enable verbose output", action="store_true"
     )
 
     args = parser.parse_args()
 
-    # Initialize bot
+    if args.verbose:
+        setup_logging("DEBUG")
+
+    # Validate target URL before doing any work
+    try:
+        _validate_url(args.target)
+    except ValueError as e:
+        logger.error("Invalid --target: %s", e)
+        return 2
+
     bot = RedTeamBot(config_file=args.config)
 
-    # List plugins if requested
     if args.list_plugins:
-        print("\n[RedTeamBot] Available plugins:")
         plugins = bot.plugin_loader.discover()
-        for plugin_name in plugins:
-            print(f"  - {plugin_name}")
+        print("\nAvailable plugins:")
+        for name in plugins:
+            print(f"  - {name}")
+        bot.close()
         return 0
 
-    # Load plugins
     if args.plugins:
         plugin_list = [p.strip() for p in args.plugins.split(",")]
         bot.load_plugins(plugin_list)
     else:
         bot.load_plugins()
 
-    # Execute plugins
     kwargs = {"target": args.target, "verbose": args.verbose}
 
     if args.plugin:
-        # Run single plugin
         result = bot.run_plugin(args.plugin, **kwargs)
-        if result:
-            print(f"\n[RedTeamBot] Plugin result: {result}")
+        if result is None:
+            bot.close()
+            return 1
+        logger.info("Plugin result: %s", result)
     else:
-        # Run all loaded plugins
         results = bot.run_all_plugins(**kwargs)
-        print(f"\n[RedTeamBot] Completed {len(results)} plugins")
+        logger.info("Completed %d plugins", len(results))
 
-    # Save results if output file specified
     if args.output:
         bot.save_results(args.output)
 
+    bot.close()
     return 0
 
 

@@ -1,42 +1,44 @@
 """
 Dynamic Plugin Loader
-Discovers and loads plugins from the plugins directory
+Discovers and loads plugins from the plugins directory.
+
+Plugin interface requirements
+------------------------------
+Each plugin module MUST define:
+  ``run(**kwargs) -> dict``
+      Entry point called by the bot. Receives keyword arguments (e.g. ``target``,
+      ``verbose``) and must return a dict of results.
+
+Each plugin module SHOULD define:
+  ``PLUGIN_INFO: dict``
+      Metadata dict with keys: name, version, description, author, requires.
 """
 
-import os
 import importlib
+import logging
+import os
 import sys
-from typing import Optional, List, Any
+from typing import Any, Dict, List, Optional
+
+logger = logging.getLogger(__name__)
+
+_REQUIRED_INFO_KEYS = ("name", "version", "description", "author")
 
 
 class PluginLoader:
-    """
-    Dynamically loads and manages plugins
-    """
+    """Dynamically loads and manages plugins."""
 
     def __init__(self, plugin_dir: str = "plugins"):
-        """
-        Initialize the plugin loader
-
-        Args:
-            plugin_dir: Directory containing plugin modules
-        """
         self.plugin_dir = plugin_dir
-        self.loaded_plugins = {}
+        self.loaded_plugins: Dict[str, Any] = {}
 
-        # Add plugin directory to Python path
         abs_plugin_dir = os.path.abspath(plugin_dir)
         parent_dir = os.path.dirname(abs_plugin_dir)
         if parent_dir not in sys.path:
             sys.path.insert(0, parent_dir)
 
     def discover(self) -> List[str]:
-        """
-        Discover available plugins in the plugin directory
-
-        Returns:
-            List of plugin names (without .py extension)
-        """
+        """Return plugin names (without .py) found in the plugin directory."""
         if not os.path.exists(self.plugin_dir):
             return []
 
@@ -48,74 +50,56 @@ class PluginLoader:
                     continue
                 plugins.append(plugin_name)
 
-
         return plugins
 
     def load(self, plugin_name: str) -> Optional[Any]:
-        """
-        Load a specific plugin by name
-
-        Args:
-            plugin_name: Name of the plugin module (without .py)
-
-        Returns:
-            Loaded plugin module or None if loading fails
-        """
+        """Load and validate a plugin module. Returns the module or None on failure."""
         if plugin_name in self.loaded_plugins:
             return self.loaded_plugins[plugin_name]
 
         try:
-            # Import the plugin module
             module_path = f"plugins.{plugin_name}"
             plugin_module = importlib.import_module(module_path)
-
-            # Validate plugin has required interface
-            if not hasattr(plugin_module, "run"):
-                print(f"Warning: Plugin '{plugin_name}' missing 'run' function")
-                return None
-
-            self.loaded_plugins[plugin_name] = plugin_module
-            return plugin_module
-
         except ImportError as e:
-            print(f"Error loading plugin '{plugin_name}': {e}")
-            return None
-        except Exception as e:
-            print(f"Unexpected error loading plugin '{plugin_name}': {e}")
+            logger.error("Failed to import plugin '%s': %s", plugin_name, e)
             return None
 
-    def load_all(self) -> dict:
-        """
-        Load all discovered plugins
+        if not hasattr(plugin_module, "run"):
+            logger.warning("Plugin '%s' is missing the required 'run' function", plugin_name)
+            return None
 
-        Returns:
-            Dictionary mapping plugin names to loaded modules
-        """
-        discovered = self.discover()
-        for plugin_name in discovered:
+        if not hasattr(plugin_module, "PLUGIN_INFO"):
+            logger.warning(
+                "Plugin '%s' is missing PLUGIN_INFO metadata (name, version, description, author)",
+                plugin_name,
+            )
+        else:
+            missing = [k for k in _REQUIRED_INFO_KEYS if k not in plugin_module.PLUGIN_INFO]
+            if missing:
+                logger.warning(
+                    "Plugin '%s' PLUGIN_INFO is missing keys: %s", plugin_name, missing
+                )
+
+        self.loaded_plugins[plugin_name] = plugin_module
+        return plugin_module
+
+    def load_all(self) -> Dict[str, Any]:
+        """Load all discovered plugins. Returns mapping of name -> module."""
+        for plugin_name in self.discover():
             self.load(plugin_name)
-
         return self.loaded_plugins
 
-    def execute(self, plugin_name: str, *args, **kwargs) -> Any:
-        """
-        Execute a plugin's run function
-
-        Args:
-            plugin_name: Name of the plugin to execute
-            *args: Positional arguments for the plugin
-            **kwargs: Keyword arguments for the plugin
-
-        Returns:
-            Result of the plugin execution or None if execution fails
-        """
+    def execute(self, plugin_name: str, **kwargs) -> Any:
+        """Execute a plugin's run() function. Returns the result or None on failure."""
         plugin = self.load(plugin_name)
         if plugin is None:
-            print(f"Cannot execute plugin '{plugin_name}': not loaded")
+            logger.error("Cannot execute plugin '%s': not loaded", plugin_name)
             return None
 
         try:
-            return plugin.run(*args, **kwargs)
+            return plugin.run(**kwargs)
         except Exception as e:
-            print(f"Error executing plugin '{plugin_name}': {e}")
+            logger.error(
+                "Error executing plugin '%s': %s", plugin_name, e, exc_info=True
+            )
             return None
